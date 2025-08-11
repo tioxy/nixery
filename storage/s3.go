@@ -28,7 +28,7 @@ type S3Backend struct {
 	downloader *manager.Downloader
 }
 
-// NewS3Backend constructs a new S3 backend based on the configured
+// Constructs a new S3 bucket backend based on the configured
 // environment variables.
 func NewS3Backend() (*S3Backend, error) {
 	bucket := os.Getenv("S3_BUCKET")
@@ -38,24 +38,21 @@ func NewS3Backend() (*S3Backend, error) {
 
 	region := os.Getenv("AWS_REGION")
 	if region == "" {
-		region = "us-east-1" // Default region
+		region = "us-east-1"
 	}
 
 	ctx := context.Background()
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
 	if err != nil {
-		log.WithError(err).Fatal("failed to load AWS configuration")
-		return nil, err
+		log.WithError(err).Fatal("failed to set up S3 client")
 	}
 
 	client := s3.NewFromConfig(cfg)
 
-	// Test bucket access
-	_, err = client.HeadBucket(ctx, &s3.HeadBucketInput{
+	if _, err := client.HeadBucket(ctx, &s3.HeadBucketInput{
 		Bucket: aws.String(bucket),
-	})
-	if err != nil {
-		log.WithError(err).WithField("bucket", bucket).Error("could not access configured S3 bucket")
+	}); err != nil {
+		log.WithError(err).WithField("bucket", bucket).Error("could not access configured bucket")
 		return nil, err
 	}
 
@@ -76,14 +73,12 @@ func (b *S3Backend) Name() string {
 }
 
 func (b *S3Backend) Persist(ctx context.Context, path, contentType string, f Persister) (string, int64, error) {
-	// Create a pipe to stream data to S3
 	pr, pw := io.Pipe()
 
 	var hash string
 	var size int64
 	var err error
 
-	// Upload in a goroutine
 	uploadDone := make(chan error, 1)
 	go func() {
 		defer close(uploadDone)
@@ -102,21 +97,19 @@ func (b *S3Backend) Persist(ctx context.Context, path, contentType string, f Per
 		uploadDone <- uploadErr
 	}()
 
-	// Write data and get hash/size
 	hash, size, err = f(pw)
-	pw.Close() // Close the write end of the pipe
+	pw.Close()
 
 	if err != nil {
-		pr.CloseWithError(err) // Close read end with error
-		<-uploadDone           // Wait for upload to finish
-		log.WithError(err).WithField("path", path).Error("failed to write data for S3 upload")
+		pr.CloseWithError(err)
+		<-uploadDone
+		log.WithError(err).WithField("path", path).Error("failed to write to S3")
 		return hash, size, err
 	}
 
-	// Wait for upload to complete
 	uploadErr := <-uploadDone
 	if uploadErr != nil {
-		log.WithError(uploadErr).WithField("path", path).Error("failed to upload to S3")
+		log.WithError(uploadErr).WithField("path", path).Error("failed to complete S3 upload")
 		return hash, size, uploadErr
 	}
 
@@ -124,7 +117,7 @@ func (b *S3Backend) Persist(ctx context.Context, path, contentType string, f Per
 }
 
 func (b *S3Backend) Fetch(ctx context.Context, path string) (io.ReadCloser, error) {
-	// Check if object exists first
+	// Probe whether the file exists before trying to fetch it
 	_, err := b.client.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(b.bucket),
 		Key:    aws.String(path),
@@ -145,7 +138,6 @@ func (b *S3Backend) Fetch(ctx context.Context, path string) (io.ReadCloser, erro
 }
 
 func (b *S3Backend) Move(ctx context.Context, old, new string) error {
-	// Copy object to new location
 	_, err := b.client.CopyObject(ctx, &s3.CopyObjectInput{
 		Bucket:     aws.String(b.bucket),
 		Key:        aws.String(new),
@@ -155,17 +147,19 @@ func (b *S3Backend) Move(ctx context.Context, old, new string) error {
 		return err
 	}
 
-	// Delete the old object
-	_, err = b.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+	// It seems that 'CopyObject' copies objects instead of
+	// renaming/moving them, hence a deletion call afterwards is
+	// required.
+	if _, err = b.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: aws.String(b.bucket),
 		Key:    aws.String(old),
-	})
-	if err != nil {
+	}); err != nil {
 		log.WithError(err).WithFields(log.Fields{
-			"old": old,
 			"new": new,
-		}).Warn("failed to delete old object after move")
-		// Don't return error as the copy succeeded
+			"old": old,
+		}).Warn("failed to delete renamed object")
+
+		// this error should not break renaming and is not returned
 	}
 
 	return nil
@@ -177,42 +171,53 @@ func (b *S3Backend) Serve(digest string, r *http.Request, w http.ResponseWriter)
 		log.WithError(err).WithFields(log.Fields{
 			"digest": digest,
 			"bucket": b.bucket,
-		}).Error("failed to generate S3 URL")
+		}).Error("failed to sign S3 URL")
+
 		return err
 	}
 
-	log.WithField("digest", digest).Info("redirecting blob request to S3")
+	log.WithField("digest", digest).Info("redirecting blob request to S3 bucket")
 
 	w.Header().Set("Location", url)
 	w.WriteHeader(303)
 	return nil
 }
 
-// constructLayerUrl creates a presigned URL for the layer object in S3
+// layerRedirect constructs the public URL of the layer object in the S3
+// bucket, signs it and redirects the user there.
+//
+// Signing the URL allows unauthenticated clients to retrieve objects from the
+// bucket.
+//
+// In case signing is not configured, a redirect to s3.amazonaws.com is
+// issued, which means the underlying bucket objects need to be publicly
+// accessible.
+//
+// The Docker client is known to follow redirects, but this might not be true
+// for all other registry clients.
 func (b *S3Backend) constructLayerUrl(digest string) (string, error) {
-	key := "layers/" + digest
+	log.WithField("layer", digest).Info("redirecting layer request to bucket")
+	object := "layers/" + digest
 
-	// Check if we should use presigned URLs (recommended for private buckets)
 	usePresignedUrls := os.Getenv("S3_USE_PRESIGNED_URLS")
 	if usePresignedUrls == "false" {
-		// Use direct public URL (bucket must be publicly readable)
 		if strings.Contains(b.bucket, ".") {
-			// Use path-style URL for buckets with dots
-			return fmt.Sprintf("https://s3.%s.amazonaws.com/%s/%s", b.region, b.bucket, key), nil
+			return ("https://s3." + b.region + ".amazonaws.com/" + b.bucket + "/" + object), nil
 		} else {
-			// Use virtual-hosted-style URL
-			return fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s", b.bucket, b.region, key), nil
+			return ("https://" + b.bucket + ".s3." + b.region + ".amazonaws.com/" + object), nil
 		}
 	}
 
-	// Create presigned URL (default behavior)
 	presignClient := s3.NewPresignClient(b.client)
 
+	opts := s3.PresignOptions{
+		Expires: 5 * time.Minute,
+	}
 	presignedReq, err := presignClient.PresignGetObject(context.TODO(), &s3.GetObjectInput{
 		Bucket: aws.String(b.bucket),
-		Key:    aws.String(key),
-	}, func(opts *s3.PresignOptions) {
-		opts.Expires = 5 * time.Minute
+		Key:    aws.String(object),
+	}, func(po *s3.PresignOptions) {
+		*po = opts
 	})
 
 	if err != nil {
